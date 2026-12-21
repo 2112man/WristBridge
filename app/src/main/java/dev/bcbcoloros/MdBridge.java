@@ -1,0 +1,59 @@
+package dev.bcbcoloros;
+
+import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
+
+/**
+ * 华为健康进程一侧：把手环电量、连接状态推给设备空间进程。
+ * 电量来自主进程的 nci.e；连接状态来自 PhoneService 的 ngk.b（两个进程各发各的，只带自己已知的字段）。
+ */
+final class MdBridge {
+    private static final long RESEND_MS = 60_000;
+    private static volatile int battery = -1;
+    private static volatile int connState = -1; // -1 未知，0 断开，1 已连接
+    private static volatile String name = null;
+    private static volatile boolean loopStarted = false;
+    private static final Handler H = new Handler(Looper.getMainLooper());
+
+    private MdBridge() {}
+
+    /** 收到一次新的电量数据（只有手环在线时才会有）。 */
+    static void onBattery(int level) {
+        battery = level;
+        send(true);
+        startLoop();
+    }
+
+    /** 主手环连接状态变化。 */
+    static void onConnection(boolean connected, String deviceName) {
+        connState = connected ? 1 : 0;
+        if (deviceName != null && !deviceName.isEmpty()) name = deviceName;
+        Log.i("[连接] 状态 -> " + (connected ? "已连接" : "已断开"));
+        send(false);
+        startLoop();
+    }
+
+    private static void startLoop() {
+        if (loopStarted) return;
+        loopStarted = true;
+        H.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                send(false); // 设备空间进程可能重启，定时补发（不带“新电量”标记）
+                H.postDelayed(this, RESEND_MS);
+            }
+        }, RESEND_MS);
+    }
+
+    private static void send(boolean fresh) {
+        if (battery < 0 && connState < 0) return;
+        Intent i = new Intent(Constants.ACTION_MD_SNAPSHOT);
+        i.setPackage(Constants.PKG_MYDEVICES);
+        if (battery >= 0) i.putExtra("battery", battery);
+        if (connState >= 0) i.putExtra("connected", connState == 1);
+        if (name != null) i.putExtra("name", name);
+        i.putExtra("fresh", fresh);
+        HealthSide.broadcastShared(i);
+    }
+}

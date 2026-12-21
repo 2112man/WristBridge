@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">WristBridge</string>
+    <string name="xposed_desc">Huawei Band &lt;-&gt; ColorOS bridge: health data sync, live window, device space, alarm / DND / hotspot control</string>
+</resources>
