@@ -115,7 +115,11 @@ final class StatusPusher {
                     "com.huawei.hwdevice.phoneprocess.service.HandleIntentService"));
             it.setAction("com.huawei.bone.ACTION_NOTIFICATION_PUSH");
             it.putExtras(b);
-            ctx.startService(it);
+            ComponentName started = ctx.startService(it);
+            if (started == null) {
+                Log.i("推送手机状态失败：startService 返回 null");
+                return;
+            }
             lastText = text;
             lastPushAt = now;
             Log.i("已推送手机状态（" + text.replace('\n', '|') + "）force=" + force);

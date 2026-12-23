@@ -1,35 +1,45 @@
 plugins {
     id 'com.android.application'
+    id 'org.jetbrains.kotlin.plugin.compose'
 }
 
 android {
     namespace 'dev.bcbcoloros'
-    compileSdk 36
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId 'dev.bcbcoloros'
         minSdk 34
-        targetSdk 36
-        versionCode 43
-        versionName '1.0.0'
+        targetSdk 37
+        versionCode 58
+        versionName '1.6.4'
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            // 探针仅自用，沿用 debug 签名即可
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.debug // 公开仓库不含签名 keystore，release 暂用 debug 签名
         }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+    buildFeatures {
+        compose = true
+    }
 }
 
 dependencies {
-    // 传统 Xposed API 82，LSPosed 兼容；只参与编译，不打进 APK
     compileOnly 'de.robv.android.xposed:api:82'
-    // 若上面的仓库无法访问：下载 api-82.jar 放进 app/libs，改用下一行
-    // compileOnly files('libs/api-82.jar')
+    implementation 'io.github.itoseo:coui:17.0.1'
+    implementation('com.github.itoseo.coui-kit:coui-icons:17.0.1') {
+        exclude group: 'com.github.itoseo.coui-kit', module: 'coui'
+    }
+    implementation 'androidx.activity:activity-compose:1.13.0'
+    implementation 'androidx.core:core-ktx:1.19.1'
 }

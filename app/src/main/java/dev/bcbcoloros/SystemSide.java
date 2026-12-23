@@ -47,6 +47,14 @@ final class SystemSide {
         BroadcastReceiver r = new BroadcastReceiver() {
             @Override
             public void onReceive(Context c, Intent i) {
+                if (i != null && ConfigCenter.ACTION_SET.equals(i.getAction())) {
+                    ConfigCenter.handleSetRequest(c, this, i);
+                    return;
+                }
+                if (i != null && ConfigCenter.ACTION_SET_BAND_MAC.equals(i.getAction())) {
+                    ConfigCenter.handleSetBandMacRequest(c, this, i);
+                    return;
+                }
                 int uid = -1;
                 try {
                     // Android 14+：发送方必须开启“共享身份”才能拿到 uid；拿不到一律拒绝
@@ -62,8 +70,12 @@ final class SystemSide {
                 Controllers.run(c, op);
             }
         };
-        ctx.registerReceiver(r, new IntentFilter(Constants.ACTION_BAND), null, h, Context.RECEIVER_EXPORTED);
+        IntentFilter filter = new IntentFilter(Constants.ACTION_BAND);
+        filter.addAction(ConfigCenter.ACTION_SET);
+        filter.addAction(ConfigCenter.ACTION_SET_BAND_MAC);
+        ctx.registerReceiver(r, filter, null, h, Context.RECEIVER_EXPORTED);
         Log.i("已在 system_server 注册指令接收器");
+        StatusCenter.register(ctx, "system_server");
     }
 
     private static boolean allowed(Context ctx, int uid, Intent i) {
@@ -77,6 +89,8 @@ final class SystemSide {
             if (uid == healthUid) return true;
         } catch (Throwable ignored) {
         }
-        return Constants.DEBUG_ALLOW_SHELL && (uid == 0 || uid == 2000);
+        // root/shell 的调试通道同样必须携带口令；不能只凭 UID 放行。
+        return Constants.DEBUG_ALLOW_SHELL && (uid == 0 || uid == 2000)
+                && Constants.DEBUG_TOKEN.equals(i.getStringExtra(Constants.EXTRA_TOKEN));
     }
 }

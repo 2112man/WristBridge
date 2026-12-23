@@ -124,13 +124,18 @@ final class Controllers {
     }
 
     private static void stopTethering(Object tm) throws Exception {
+        Method stop;
         try {
-            tm.getClass().getMethod("stopTethering", int.class).invoke(tm, 0);
-            Log.i("热点：已调用 stopTethering(int)");
-        } catch (Throwable t) {
-            Log.i("stopTethering(int) 失败，改用 stopAllTethering: " + t);
+            stop = tm.getClass().getMethod("stopTethering", int.class);
+        } catch (NoSuchMethodException e) {
+            // 仅方法签名缺失时才回退；实际调用抛异常不能升级为“关闭所有共享”，
+            // 否则会把 USB / 蓝牙共享一起断掉。
+            Log.i("stopTethering(int) 不存在，改用 stopAllTethering: " + e);
             tm.getClass().getMethod("stopAllTethering").invoke(tm);
+            return;
         }
+        stop.invoke(tm, 0);
+        Log.i("热点：已调用 stopTethering(int)");
     }
 
     /** 日志证实 ColorOS 17 的请求类是嵌套类 TetheringManager$TetheringRequest，Builder(int) 构造。 */

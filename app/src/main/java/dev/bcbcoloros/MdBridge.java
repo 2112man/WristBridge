@@ -3,6 +3,7 @@ package dev.bcbcoloros;
 import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 华为健康进程一侧：把手环电量、连接状态推给设备空间进程。
@@ -13,7 +14,7 @@ final class MdBridge {
     private static volatile int battery = -1;
     private static volatile int connState = -1; // -1 未知，0 断开，1 已连接
     private static volatile String name = null;
-    private static volatile boolean loopStarted = false;
+    private static final AtomicBoolean LOOP_STARTED = new AtomicBoolean(false);
     private static final Handler H = new Handler(Looper.getMainLooper());
 
     private MdBridge() {}
@@ -35,8 +36,7 @@ final class MdBridge {
     }
 
     private static void startLoop() {
-        if (loopStarted) return;
-        loopStarted = true;
+        if (!LOOP_STARTED.compareAndSet(false, true)) return;
         H.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -55,5 +55,14 @@ final class MdBridge {
         if (name != null) i.putExtra("name", name);
         i.putExtra("fresh", fresh);
         HealthSide.broadcastShared(i);
+    }
+
+    static void fillStatus(org.json.JSONObject o) {
+        try {
+            o.put("battery", battery);
+            o.put("connState", connState);
+            if (name != null) o.put("name", name);
+        } catch (Throwable ignored) {
+        }
     }
 }

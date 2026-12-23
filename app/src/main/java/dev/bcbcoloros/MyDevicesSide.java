@@ -77,7 +77,8 @@ final class MyDevicesSide {
     private static Method obsAdd, obsUpdated, obsConn;
     private static Class<?> connectStateCls;
     private static volatile boolean observerAdded = false;
-    private static volatile boolean lastPushedConnected = false;
+    /** 三态：null=尚未向当前观察者推送过连接状态；false/true=上次成功推送的值。 */
+    private static volatile Boolean lastPushedConnected = null;
     private static volatile boolean observerRemoveHooked = false;
     private static Class<?> deviceAppCls;
 
@@ -120,6 +121,7 @@ final class MyDevicesSide {
             }
         }, 15000);
         Log.i("[设备空间] 已安装（已有快照=" + registered + " 电量=" + battery + "）");
+        StatusCenter.register(app, "mydevices");
     }
 
     private static void safe(String what, Runnable r) {
@@ -197,7 +199,8 @@ final class MyDevicesSide {
             BluetoothDevice hit = null;
             for (BluetoothDevice d : set) {
                 try {
-                    if (BAND_MAC.equalsIgnoreCase(d.getAddress())) { hit = d; break; }
+                    String configuredMac = ConfigCenter.readBandMac(appCtx);
+                    if (configuredMac.equalsIgnoreCase(d.getAddress())) { hit = d; break; }
                 } catch (Throwable ignored) {
                 }
             }
@@ -284,6 +287,17 @@ final class MyDevicesSide {
                 name = p.getString("name", "华为手环");
                 connectTime = p.getLong("ct", 0);
             }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void fillStatus(org.json.JSONObject o) {
+        try {
+            o.put("registered", registered);
+            o.put("battery", battery);
+            o.put("connected", connected);
+            o.put("name", name);
+            o.put("connectTime", connectTime);
         } catch (Throwable ignored) {
         }
     }
@@ -476,6 +490,7 @@ final class MyDevicesSide {
                 if (!SELF_PKG.equals(p.args[0])) return;
                 observer = p.args[1];
                 observerAdded = false;
+                lastPushedConnected = null;
                 Log.i("[设备空间] 捕获到观察者: " + observer.getClass().getName());
                 hookObserverRemoval(observer.getClass());
                 worker.post(new Runnable() { public void run() { pushObserverState(); } });
@@ -501,6 +516,7 @@ final class MyDevicesSide {
                     if (p.args.length > 0 && (SELF_PKG.equals(p.args[0]) || DEVICE_ID.equals(p.args[0]))) {
                         p.setResult(null);
                         observerAdded = false;
+                        lastPushedConnected = null;
                         worker.postDelayed(new Runnable() { public void run() { reinject(); } }, 1000);
                     }
                 }
@@ -532,14 +548,15 @@ final class MyDevicesSide {
             } else {
                 obsUpdated.invoke(observer, DEVICE_ID);
             }
-            if (obsConn != null && connectStateCls != null && lastPushedConnected != connected) {
+            if (obsConn != null && connectStateCls != null
+                    && !Boolean.valueOf(connected).equals(lastPushedConnected)) {
                 try {
                     Object st = enumConst(connectStateCls, connected ? "CONNECTED" : "DISCONNECTED");
                     obsConn.invoke(observer, DEVICE_ID, st);
                     lastPushedConnected = connected;
                 } catch (Throwable t) {
                     Log.i("[设备空间] 推送连接状态失败: " + t);
-                    lastPushedConnected = connected;
+                    // 失败时不更新已推送状态，下次 reinject 继续重试。
                 }
             }
         } catch (Throwable t) {
@@ -759,7 +776,7 @@ final class MyDevicesSide {
         return b;
     }
 
-    private static File iconFile() {
+    private static synchronized File iconFile() {
         try {
             File f = new File(appCtx.getCacheDir(), "bcbx_band_icon_v3.png");
             if (!f.exists() || f.length() == 0) {

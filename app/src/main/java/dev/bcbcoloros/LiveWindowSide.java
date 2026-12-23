@@ -13,6 +13,10 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -22,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -43,6 +48,21 @@ final class LiveWindowSide {
     private static volatile int dbgListLog = 0;
     private static volatile int dbgSeedlingLog = 0;
     private static volatile int dbgUiLog = 0;
+    private static volatile boolean installed = false;
+    private static volatile int activeCount = 0;
+    private static volatile int pendingCount = 0;
+    private static volatile long lastEventAt = 0L;
+    private static volatile int lastEventOp = -1;
+    private static volatile String lastEventTitle = "";
+    private static volatile String lastEventText = "";
+    private static final Object DEBUG_LOCK = new Object();
+    private static final int DEBUG_MAX = 50;
+    private static final int DEBUG_RAW_MAX = 6000;
+    private static JSONArray debugRecords = new JSONArray();
+    private static File debugFile;
+    private static long debugSeq = 0;
+    private static boolean debugDirty = false;
+    private static boolean debugPersistScheduled = false;
     /** 卡片 sid -> 实况窗 key（支持多 App 并行） */
     /**
      * 通用兜底允许的 App（流体云 → 实况窗）。高德在专门分支，无需列入。
@@ -75,6 +95,7 @@ final class LiveWindowSide {
                 if (DONE.compareAndSet(false, true)) {
                     ctx = (Context) p.thisObject;
                     install(lp.classLoader);
+                    StatusCenter.register(ctx, "systemui");
                 }
             }
         });
@@ -85,10 +106,25 @@ final class LiveWindowSide {
             HandlerThread ht = new HandlerThread("bcbx-livewindow");
             ht.start();
             worker = new Handler(ht.getLooper());
+            installed = true;
+            initDebugStore(ctx);
+            ConfigCenter.addListener(new Runnable() {
+                public void run() {
+                    final Handler w = worker;
+                    if (w != null) {
+                        w.post(new Runnable() {
+                            public void run() { reconcileConfig(); }
+                        });
+                    }
+                }
+            });
             Class<?> repo = XposedHelpers.findClassIfExists(
                     "com.oplus.systemui.statusbar.notification.livealert.data.repository.OplusLiveAlertNotificationsRepository", cl);
             if (repo == null) {
                 Log.i("[实况] 未找到 LiveAlert Repository，跳过");
+                // 通知通道与 Seedling 通道相互独立；Repository 改名不应连带关闭插件通道。
+                hookSeedlingCl(cl);
+                hookSeedlingPluginManager(cl);
                 return;
             }
             int hooked = 0;
@@ -99,6 +135,7 @@ final class LiveWindowSide {
                 XposedHelpers.findAndHookMethod(repo, "entryToLiveAlert", entryCls, int.class, int.class, boolean.class,
                         new XC_MethodHook() {
                             protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
+                                if (p.hasThrowable()) return;
                                 try {
                                     final StatusBarNotification sbn = ((StatusBarNotification)
                                             XposedHelpers.callMethod(p.args[0], "getSbn")).clone();
@@ -127,6 +164,7 @@ final class LiveWindowSide {
             try {
                 XposedHelpers.findAndHookMethod(repo, "setLiveAlerts", List.class, new XC_MethodHook() {
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
+                        if (p.hasThrowable()) return;
                         try {
                             final List<?> list = (List<?>) XposedHelpers.getObjectField(p.thisObject, "liveAlertList");
                             final List<StatusBarNotification> snbs = new ArrayList<StatusBarNotification>();
@@ -170,6 +208,7 @@ final class LiveWindowSide {
             try {
                 XposedBridge.hookAllMethods(repo, "access$notifyNotificationRemove", new XC_MethodHook() {
                     protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
+                        if (p.hasThrowable()) return;
                         try {
                             if (p.args != null && p.args.length > 1 && p.args[1] instanceof StatusBarNotification) {
                                 final String key = ((StatusBarNotification) p.args[1]).getKey();
@@ -275,7 +314,17 @@ final class LiveWindowSide {
                         protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
                             try {
                                 if (p.args != null && p.args.length > 0 && p.args[0] != null) {
-                                    onCardUiData(p.thisObject, p.args[0]);
+                                    final Object cardObj = p.thisObject;
+                                    final Object uiObj = p.args[0];
+                                    // 所有实况窗状态（active/pending/sidToKey/pendingEnds）只在 worker 线程读写。
+                                    // 插件回调线程不能直接进 onCardUiData，否则会与 flush()/onList() 竞争。
+                                    if (worker != null) {
+                                        worker.post(new Runnable() {
+                                            public void run() {
+                                                onCardUiData(cardObj, uiObj);
+                                            }
+                                        });
+                                    }
                                 }
                             } catch (Throwable t) {
                                 Log.i("[实况] UIData 处理异常: " + t);
@@ -284,24 +333,19 @@ final class LiveWindowSide {
                     };
                     XposedBridge.hookAllMethods(cCard, "h", uiCb);
                     XposedBridge.hookAllMethods(cCard, "e", uiCb);
-                    // 生命周期：卡片销毁/释放后延时 15s 结束对应实况窗（有新数据会取消）
+                    // 生命周期：卡片销毁/释放后延时 3s 结束对应实况窗（有新数据会取消）
                     XC_MethodHook lifeCb = new XC_MethodHook() {
                         protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
                             try {
-                                String sid = "";
-                                try {
-                                    sid = String.valueOf(XposedHelpers.callMethod(p.thisObject, "getServiceId"));
-                                } catch (Throwable ignored) {
-                                }
-                                String mn = p.method.getName();
+                                final String mn = p.method.getName();
                                 if ("onHide".equals(mn)) return; // 仅诊断用，不联动
-                                final String k = sidToKey.get(sid);
-                                if (k != null) {
-                                    Log.i("[实况] 卡片生命周期 " + mn + " sid=" + sid + " key=" + k);
-                                    if ("onDestroy".equals(mn) || "release".equals(mn)) {
-                                        scheduleEnd(sid, k);
+                                final Object cardObj = p.thisObject;
+                                if (worker == null) return;
+                                worker.post(new Runnable() {
+                                    public void run() {
+                                        handleCardLifecycle(mn, cardObj);
                                     }
-                                }
+                                });
                             } catch (Throwable ignored) {
                             }
                         }
@@ -316,6 +360,25 @@ final class LiveWindowSide {
             }
         } catch (Throwable t) {
             Log.i("[实况] hookSeedlingCl 失败: " + t);
+        }
+    }
+
+    /** 在 worker 线程处理插件卡片生命周期，避免跨线程操作 sidToKey / pendingEnds。 */
+    private static void handleCardLifecycle(String mn, Object cardObj) {
+        try {
+            String sid = "";
+            try {
+                sid = String.valueOf(XposedHelpers.callMethod(cardObj, "getServiceId"));
+            } catch (Throwable ignored) {
+            }
+            final String k = sidToKey.get(sid);
+            if (k != null) {
+                Log.i("[实况] 卡片生命周期 " + mn + " sid=" + sid + " key=" + k);
+                if ("onDestroy".equals(mn) || "release".equals(mn)) {
+                    scheduleEnd(sid, k);
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -353,29 +416,79 @@ final class LiveWindowSide {
         return true;
     }
 
-    /** 高德导航：distanceWithUnit + operation + where */
+    /**
+     * 高德文案提取，兼容多个高德卡片版本：
+     * - 驾车：distanceWithUnit + operation + where；
+     * - 骑行/步行导航：primaryInfo（如“59米后左转”/“8米后通过阶梯”）；
+     * - 公交/地铁导航：行程提醒卡、步行到站卡等使用 titleInLock / capsuleLeftText+capsuleRightText / cardPrimaryInfo。
+     */
     private static String amapText(JSONObject ui) {
         String dist = clean(ui.optString("distanceWithUnit", ""));
         String opText = clean(ui.optString("operation", ""));
         String where = clean(ui.optString("where", ""));
-        boolean showWhere = ui.optBoolean("isShowWhere", true);
-        StringBuilder tb = new StringBuilder();
-        if (!dist.isEmpty()) tb.append(dist);
-        if (showWhere && !opText.isEmpty()) {
-            if (tb.length() > 0) tb.append(' ');
-            tb.append(opText);
+        if (!dist.isEmpty() || !opText.isEmpty() || !where.isEmpty()) {
+            boolean showWhere = ui.optBoolean("isShowWhere", true);
+            StringBuilder tb = new StringBuilder();
+            if (!dist.isEmpty()) tb.append(dist);
+            // isShowWhere 只控制地点；转向动作（进入/左转/右转）无论是否显示地点都必须保留。
+            if (!opText.isEmpty()) {
+                if (tb.length() > 0) tb.append(' ');
+                tb.append(opText);
+            }
+            if (showWhere && !where.isEmpty()) {
+                if (tb.length() > 0) tb.append(' ');
+                tb.append(where);
+            }
+            return tb.toString().trim();
         }
-        if (showWhere && !where.isEmpty()) {
-            if (tb.length() > 0) tb.append(' ');
-            tb.append(where);
+        String primary = clean(ui.optString("primaryInfo", ""));
+        if (!primary.isEmpty()) return primary;
+        String titleLock = clean(ui.optString("titleInLock", ""));
+        if (!titleLock.isEmpty()) return titleLock;
+        String capsuleLeft = clean(ui.optString("capsuleLeftText", ""));
+        String capsuleRight = clean(ui.optString("capsuleRightText", ""));
+        if (!capsuleLeft.isEmpty()) return (capsuleLeft + capsuleRight).trim();
+        String cardPrimary = clean(ui.optString("cardPrimaryInfo", ""));
+        if (!cardPrimary.isEmpty()) return cardPrimary;
+        String cardSecondary = clean(ui.optString("cardSecondaryInfo", ""));
+        if (!cardSecondary.isEmpty()) return cardSecondary;
+        String rightInfo = clean(ui.optString("rightInfo", ""));
+        if (!rightInfo.isEmpty()) return rightInfo;
+        return "";
+    }
+
+    /**
+     * 支付宝里哈啰单车小程序 Seedling 卡（10000806/10000810，sid=536879012）：
+     * title=骑行中, desc=费用实时计价中, rideStart=骑行时长：, rideTime=约1分钟
+     * → 合并为第一行状态：「骑行中 · 费用实时计价中 · 骑行时长约1分钟」。
+     */
+    private static String helloBikeText(JSONObject ui) {
+        String title = clean(ui.optString("title", ""));
+        String desc = clean(ui.optString("desc", ""));
+        String rideDesc = clean(ui.optString("rideDesc", ""));
+        String rideStart = clean(ui.optString("rideStart", ""));
+        String rideTime = clean(ui.optString("rideTime", ""));
+        StringBuilder sb = new StringBuilder();
+        if (!title.isEmpty()) sb.append(title);
+        if (!desc.isEmpty() && !desc.equals(title)) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(desc);
         }
-        return tb.toString().trim();
+        if (!rideDesc.isEmpty()) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(rideDesc);
+        } else if (!rideTime.isEmpty()) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(rideStart.isEmpty() ? "骑行时长：" : rideStart).append(rideTime);
+        }
+        return sb.toString().trim();
     }
 
     private static final String[] GENERIC_KEYS = {
             "subTitle", "subtitle", "content", "text", "desc", "description", "message", "msg",
             "status", "tips", "tip", "title", "mainTitle", "headline", "name", "where", "address",
-            "poiName", "roadName", "timeText", "remainTimeText", "progressText"
+            "poiName", "roadName", "timeText", "remainTimeText", "progressText",
+            "shortTitle", "ticker", "brand", "shortContent", "notificationTitle"
     };
 
     /** 通用兜底：从 ui_data 里挑 1~2 个像文案的字符串；不行再退回 SeedlingUIData 的 title/des */
@@ -453,6 +566,49 @@ final class LiveWindowSide {
         } catch (Throwable t) {
             return;
         }
+        handleUiJson(js, pui, null, null);
+    }
+
+    /**
+     * 调试注入：把一段伪造的高德 Seedling 原始 JSON 喂进与真实卡片完全相同的处理链路
+     * （解析 → amapText → 开关门控 → pending → HealthSide → 华为 → 手环）。
+     * 只允许 UI 进程经 StatusCenter 的 UID 校验通道调用；不触碰高德 App。
+     */
+    static void injectDebugSeedling(final String js, final boolean endOnly, final String debugId, final String debugNonce) {
+        final Handler w = worker;
+        if (w == null) {
+            Log.i("[实况] 调试注入失败：worker 未就绪");
+            return;
+        }
+        w.post(new Runnable() {
+            public void run() {
+                try {
+                    Log.i("[实况] 调试注入 Seedling endOnly=" + endOnly + " len=" + (js == null ? 0 : js.length()));
+                    JSONObject root = new JSONObject(js == null || js.length() == 0 ? "{}" : js);
+                    JSONObject opt = root.optJSONObject("options");
+                    String srcPkg = opt == null ? "" : opt.optString("dataSourcePkgName", "");
+                    if (endOnly) {
+                        String ckey = root.optString("card_unique_key", "");
+                        String sid = sidOf(ckey);
+                        if (sid.isEmpty()) sid = "h" + Integer.toHexString(ckey.hashCode());
+                        String key = (srcPkg != null && srcPkg.length() > 0 && !"com.autonavi.minimap".equals(srcPkg))
+                                ? ("bcbx:seed:" + srcPkg + ":" + sid) : ("bcbx:amap:" + sid);
+                        cancelPendingEnd(sid);
+                        sidToKey.remove(sid);
+                        end(key, debugId, debugNonce);
+                        recordDebug("seedling", srcPkg, key, "", "", -1, 2, js, "ended", "调试注入结束");
+                    } else {
+                        handleUiJson(js, null, debugId, debugNonce);
+                    }
+                } catch (Throwable t) {
+                    Log.i("[实况] 调试注入异常: " + t);
+                }
+            }
+        });
+    }
+
+    /** onCardUiData 取到的字节与调试注入的原始 JSON 共用的处理函数（务必在 worker 线程调用）。 */
+    private static void handleUiJson(String js, Object pui, String debugId, String debugNonce) {
         if (js == null || js.length() < 10) return;
         JSONObject root;
         try {
@@ -466,12 +622,59 @@ final class LiveWindowSide {
         if ("com.android.systemui".equals(srcPkg) || "dev.bcbcoloros".equals(srcPkg)) return;
         JSONObject ui = root.optJSONObject("ui_data");
         if (ui == null) ui = new JSONObject();
+        // 调试注入可选元数据：让模拟卡也能使用华为实况窗进度可视化模板（如高德打车 TAXI）。
+        JSONObject dbgMeta = root.optJSONObject("__bcbxDebug");
+        int dbgProgress = dbgMeta == null ? -1 : dbgMeta.optInt("progress", -1);
+        String dbgEvent = dbgMeta == null ? "" : dbgMeta.optString("event", "");
+        int dbgLiveType = dbgMeta == null ? 0 : dbgMeta.optInt("liveType", 0);
         String ckey = root.optString("card_unique_key", "");
         String sid = sidOf(ckey);
-        if (sid.isEmpty()) sid = "x";
+        if (sid.isEmpty()) {
+            // 不能把所有无 sid 的卡片都映射到同一个 "x"，否则不同 App 会互相结束实况窗。
+            if (ckey.isEmpty()) {
+                recordDebug("seedling", srcPkg, "", "", "", -1, 0, js, "skipped", "缺少 card_unique_key");
+                return;
+            }
+            sid = "h" + Integer.toHexString(ckey.hashCode());
+        }
 
         boolean isAmap = "com.autonavi.minimap".equals(srcPkg);
-        if (!isAmap && !GENERIC_PKGS.contains(srcPkg)) {
+        boolean isAlipay = "com.eg.android.AlipayGphone".equals(srcPkg);
+        // 支付宝内的哈啰单车小程序 Seedling 卡（ui 带 rideTime/rideDesc/rideStart）。
+        boolean isHelloBike = isAlipay && (ui.has("rideTime") || ui.has("rideDesc") || ui.has("rideStart"));
+        String key = isAmap ? ("bcbx:amap:" + sid) : ("bcbx:seed:" + srcPkg + ":" + sid);
+        String routeText;
+        if (isAmap) {
+            routeText = amapText(ui);
+            if (routeText == null || routeText.trim().isEmpty()) {
+                // 高德打车等新卡片可能使用现有优先级之外的字段：兜底走通用文案提取，尽量把可读文字带给手环。
+                String fallback = genericText(ui, pui);
+                if (fallback != null && !fallback.trim().isEmpty()) {
+                    routeText = fallback;
+                    Log.i("[实况] 高德卡片走通用兜底文案 pkg=" + srcPkg + " title=" + routeText);
+                }
+            }
+        } else if (isHelloBike) {
+            routeText = helloBikeText(ui);
+            if (routeText == null || routeText.trim().isEmpty()) {
+                routeText = genericText(ui, pui);
+            }
+        } else {
+            routeText = genericText(ui, pui);
+        }
+        // 高德/哈啰单车统一交换版式：第一行 title=状态文案，第二行 text=固定应用名。
+        String title = (isAmap || isHelloBike) ? (routeText == null ? "" : routeText.trim()) : appLabel(srcPkg);
+        String text = isAmap ? "高德导航" : (isHelloBike ? "哈啰单车" : routeText);
+        boolean masterOn = ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE);
+        boolean sourceOn = isAmap ? ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE_AMAP)
+                : ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE_GENERIC);
+        if (!masterOn || !sourceOn) {
+            recordDebug("seedling", srcPkg, key, title, text, -1, 0, js, "skipped",
+                    !masterOn ? "实况窗总开关关闭" : (isAmap ? "高德导航开关关闭" : "通用实况窗开关关闭"));
+            return;
+        }
+        if (!isAmap && !isHelloBike && !GENERIC_PKGS.contains(srcPkg)) {
+            recordDebug("seedling", srcPkg, key, title, text, -1, 0, js, "skipped", "未适配应用");
             if (dbgUiLog < 20) {
                 dbgUiLog++;
                 String raw = ui.toString();
@@ -480,9 +683,8 @@ final class LiveWindowSide {
             }
             return;
         }
-        String title = isAmap ? "高德导航" : appLabel(srcPkg);
-        String text = isAmap ? amapText(ui) : genericText(ui, pui);
-        if (text == null || text.trim().isEmpty()) {
+        if (routeText == null || routeText.trim().isEmpty()) {
+            recordDebug("seedling", srcPkg, key, title, text == null ? "" : text, -1, 0, js, "skipped", "无可用文案");
             if (dbgUiLog < 15) {
                 dbgUiLog++;
                 String raw = ui.toString();
@@ -491,13 +693,23 @@ final class LiveWindowSide {
             }
             return;
         }
-        text = text.trim();
-        String key = isAmap ? ("bcbx:amap:" + sid) : ("bcbx:seed:" + srcPkg + ":" + sid);
+        routeText = routeText.trim();
+        if (isAmap) {
+            title = routeText;
+            text = "高德导航";
+        } else if (isHelloBike) {
+            title = routeText;
+            text = "哈啰单车";
+        } else {
+            text = routeText;
+        }
         try {
             // 同一 sid 有新数据：取消待执行的结束
             cancelPendingEnd(sid);
             JSONObject old = active.get(key);
-            if (old != null && text.equals(old.optString("text")) && title.equals(old.optString("title"))) {
+            if ((debugId == null || debugId.length() == 0) && old != null
+                    && text.equals(old.optString("text")) && title.equals(old.optString("title"))) {
+                recordDebug("seedling", srcPkg, key, title, text, -1, 1, js, "unchanged", "内容未变化");
                 return;
             }
             String prev = sidToKey.get(sid);
@@ -512,11 +724,19 @@ final class LiveWindowSide {
                     .put("package", srcPkg)
                     .put("title", title)
                     .put("text", text)
-                    .put("progress", -1)
+                    .put("progress", dbgProgress)
                     .put("operation", exists ? 1 : 0)
                     .put("atMs", System.currentTimeMillis());
+            if (dbgEvent != null && dbgEvent.length() > 0) ev.put("event", dbgEvent);
+            if (dbgLiveType > 0) ev.put("liveType", dbgLiveType);
+            if (debugId != null && debugId.length() > 0) {
+                ev.put("debugId", debugId);
+                if (debugNonce != null) ev.put("debugNonce", debugNonce);
+            }
+            recordDebug("seedling", srcPkg, key, title, text, dbgProgress, exists ? 1 : 0, js, "forwarded", "");
             pending.put(key, ev);
-            Log.i("[实况] " + (isAmap ? "高德导航" : "流体云") + " " + (exists ? "更新" : "新建")
+            pendingCount = pending.size();
+            Log.i("[实况] " + (isAmap ? "高德导航" : (isHelloBike ? "哈啰单车" : "流体云")) + " " + (exists ? "更新" : "新建")
                     + " pkg=" + srcPkg + " title=" + title + " text=" + text
                     + " sid=" + sid + " key=" + ckey);
             flush();
@@ -532,15 +752,15 @@ final class LiveWindowSide {
             public void run() {
                 pendingEnds.remove(sid);
                 if (key.equals(sidToKey.get(sid))) {
-                    Log.i("[实况] 卡片已销毁且 15s 无新数据，结束实况窗 key=" + key);
+                    Log.i("[实况] 卡片已销毁且 3s 无新数据，结束实况窗 key=" + key);
                     sidToKey.remove(sid);
                     end(key);
                 }
             }
         };
         pendingEnds.put(sid, r);
-        worker.postDelayed(r, 15000);
-        Log.i("[实况] 卡片销毁，安排 15s 后结束实况窗 key=" + key);
+        worker.postDelayed(r, 3000);
+        Log.i("[实况] 卡片销毁，安排 3s 后结束实况窗 key=" + key);
     }
 
     private static void cancelPendingEnd(String sid) {
@@ -611,6 +831,7 @@ final class LiveWindowSide {
         try {
             String key = sbn.getKey();
             if (!(z && appCanBePromoted(sbn))) {
+                recordLiveDebug(sbn, z, "skipped", "未提升/不可提升", 0);
                 if (dropLog < 60) {
                     dropLog++;
                     Log.i("[实况] 跳过（未提升/不可提升） pkg=" + sbn.getPackageName() + " z=" + z
@@ -621,6 +842,7 @@ final class LiveWindowSide {
             }
             Notification n = sbn.getNotification();
             if (n == null || (n.flags & 512) != 0) {
+                recordLiveDebug(sbn, z, "skipped", n == null ? "通知为空" : "FLAG_ONLY_ALERT_ONCE", 0);
                 end(key);
                 return;
             }
@@ -636,6 +858,7 @@ final class LiveWindowSide {
                 }
             }
             if (text.isEmpty()) {
+                recordLiveDebug(sbn, z, "skipped", "无正文", 0);
                 if (dropLog < 60) {
                     dropLog++;
                     Log.i("[实况] 跳过（无正文） key=" + key + " title=" + title);
@@ -650,36 +873,151 @@ final class LiveWindowSide {
                     progress = (int) (((long) cur * 100L) / max);
                 }
             }
-            JSONObject old = active.get(key);
-            if (old != null && title.equals(old.optString("title")) && text.equals(old.optString("text"))
-                    && progress == old.optInt("progress", -1)) {
+            if (!ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE)) {
+                recordLiveDebug(sbn, z, "skipped", "实况窗总开关关闭", 0);
                 return;
             }
-            int identity = MoonPayload.identity(key);
-            JSONObject ev = new JSONObject()
-                    .put("key", key)
-                    .put("nativeId", identity)
-                    .put("package", sbn.getPackageName())
-                    .put("title", title)
-                    .put("text", text)
-                    .put("progress", progress)
-                    .put("operation", old != null ? 1 : 0)
-                    .put("atMs", System.currentTimeMillis());
-            pending.put(key, ev);
-            Log.i("[实况] 捕获 pkg=" + sbn.getPackageName() + " op=" + ev.optInt("operation")
-                    + " progress=" + progress + " title=" + title + " text=" + text);
-            flush();
+            deliverLiveAlert(key, sbn.getPackageName(), title, text, progress, null, null, sbn, z);
         } catch (Throwable t) {
             Log.i("[实况] capture 异常: " + t);
         }
     }
 
+    /** LiveAlert（OPPO 通知型流体云）统一入队：真实通知与调试仿真共用。 */
+    private static void deliverLiveAlert(String key, String pkg, String title, String text, int progress,
+                                         String debugId, String debugNonce, StatusBarNotification sbn, boolean promoted) {
+        try {
+            boolean isDebug = debugId != null && debugId.length() > 0;
+            JSONObject old = active.get(key);
+            if (!isDebug && old != null && title.equals(old.optString("title")) && text.equals(old.optString("text"))
+                    && progress == old.optInt("progress", -1)) {
+                if (sbn != null) recordLiveDebug(sbn, promoted, "unchanged", "内容未变化", old != null ? 1 : 0);
+                return;
+            }
+            JSONObject ev = new JSONObject()
+                    .put("key", key)
+                    .put("nativeId", MoonPayload.identity(key))
+                    .put("package", pkg)
+                    .put("title", title)
+                    .put("text", text)
+                    .put("progress", progress)
+                    .put("operation", old != null ? 1 : 0)
+                    .put("atMs", System.currentTimeMillis());
+            if (isDebug) {
+                ev.put("debugId", debugId);
+                if (debugNonce != null) ev.put("debugNonce", debugNonce);
+            }
+            if (sbn != null) recordLiveDebug(sbn, promoted, "forwarded", "", old != null ? 1 : 0);
+            else recordDebug("livealert", pkg, key, title, text, progress, old != null ? 1 : 0,
+                    "", "forwarded", "");
+            pending.put(key, ev);
+            pendingCount = pending.size();
+            if (sbn != null) {
+                Log.i("[实况] 捕获 pkg=" + pkg + " op=" + ev.optInt("operation")
+                        + " progress=" + progress + " title=" + title + " text=" + text);
+            } else {
+                Log.i("[实况] 调试 LiveAlert pkg=" + pkg + " op=" + ev.optInt("operation")
+                        + " progress=" + progress + " title=" + title + " text=" + text);
+            }
+            flush();
+        } catch (Throwable t) {
+            Log.i("[实况] LiveAlert 处理异常: " + t);
+        }
+    }
+
+    /** 调试注入：伪造一条 LiveAlert 事件（endOnly=true 时结束该 key 的活动卡片）。 */
+    static void injectDebugLiveAlert(final String js, final boolean endOnly, final String debugId, final String debugNonce) {
+        final Handler w = worker;
+        if (w == null) {
+            Log.i("[实况] 调试注入 LiveAlert 失败：worker 未就绪");
+            return;
+        }
+        w.post(new Runnable() {
+            public void run() {
+                try {
+                    Log.i("[实况] 调试注入 LiveAlert endOnly=" + endOnly + " len=" + (js == null ? 0 : js.length()));
+                    JSONObject root = new JSONObject(js == null || js.length() == 0 ? "{}" : js);
+                    String pkg = root.optString("pkg", "");
+                    String key = root.optString("key", "");
+                    if (key.isEmpty()) key = "bcbx:livealert:debug:" + pkg;
+                    if (endOnly) {
+                        end(key, debugId, debugNonce);
+                        recordDebug("livealert", pkg, key, "", "", -1, 2, js, "ended", "调试注入结束");
+                        return;
+                    }
+                    String title = root.optString("title", "");
+                    String text = root.optString("text", "");
+                    int progress = root.optInt("progress", -1);
+                    if (!ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE)) {
+                        recordDebug("livealert", pkg, key, title, text, progress, 0, js, "skipped", "实况窗总开关关闭");
+                        return;
+                    }
+                    if (text == null || text.isEmpty()) {
+                        recordDebug("livealert", pkg, key, title, text, progress, 0, js, "skipped", "无正文");
+                        return;
+                    }
+                    deliverLiveAlert(key, pkg, title, text, progress, debugId, debugNonce, null, true);
+                } catch (Throwable t) {
+                    Log.i("[实况] 调试注入 LiveAlert 异常: " + t);
+                }
+            }
+        });
+    }
+
+    private static void recordLiveDebug(StatusBarNotification sbn, boolean promoted, String status, String reason, int op) {
+        try {
+            Notification n = sbn.getNotification();
+            String title = "";
+            String text = "";
+            int progress = -1;
+            if (n != null) {
+                if (n.extras != null) {
+                    title = str(n.extras, "android.title");
+                    text = str(n.extras, "android.text");
+                    if (text.isEmpty()) text = str(n.extras, "android.bigText");
+                    if (text.isEmpty()) text = str(n.extras, "android.subText");
+                    if (!n.extras.getBoolean("android.progressIndeterminate", false)) {
+                        int max = n.extras.getInt("android.progressMax", 0);
+                        int cur = n.extras.getInt("android.progress", -1);
+                        if (max > 0 && cur >= 0 && cur <= max) progress = (int) (((long) cur * 100L) / max);
+                    }
+                }
+            }
+            JSONObject raw = new JSONObject();
+            raw.put("channel", "livealert");
+            raw.put("package", sbn.getPackageName());
+            raw.put("key", sbn.getKey());
+            raw.put("promoted", promoted);
+            raw.put("flags", n == null ? -1 : n.flags);
+            raw.put("title", title);
+            raw.put("text", text);
+            raw.put("progress", progress);
+            recordDebug("livealert", sbn.getPackageName(), sbn.getKey(), title, text, progress, op,
+                    raw.toString(), status, reason);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void end(String key) {
+        end(key, null, null);
+    }
+
+    private static void end(String key, String debugId, String debugNonce) {
         JSONObject ev = active.get(key);
         if (ev == null) ev = pending.get(key);
         if (ev == null) return;
         try {
-            pending.put(key, new JSONObject(ev.toString()).put("operation", 2).put("atMs", System.currentTimeMillis()));
+            JSONObject out = new JSONObject(ev.toString()).put("operation", 2).put("atMs", System.currentTimeMillis());
+            if (debugId != null && debugId.length() > 0) {
+                out.put("debugId", debugId);
+                if (debugNonce != null) out.put("debugNonce", debugNonce);
+            } else {
+                // 普通生命周期结束不带调试回执，避免重复回执到旧的调试条目。
+                out.remove("debugId");
+                out.remove("debugNonce");
+            }
+            pending.put(key, out);
+            pendingCount = pending.size();
             Log.i("[实况] 结束 key=" + key);
             flush();
         } catch (Throwable ignored) {
@@ -710,6 +1048,10 @@ final class LiveWindowSide {
                 i.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
                 i.putExtra("json", json);
                 i.putExtra(Constants.MOON_TOKEN_KEY, Constants.MOON_TOKEN);
+                if (ev.has("debugId")) {
+                    i.putExtra("debug_id", ev.optString("debugId"));
+                    i.putExtra("debug_nonce", ev.optString("debugNonce"));
+                }
                 ctx.sendBroadcast(i);
                 sent = true;
             } catch (Throwable t) {
@@ -722,6 +1064,12 @@ final class LiveWindowSide {
                     active.put(en.getKey(), ev);
                 }
                 it.remove();
+                activeCount = active.size();
+                pendingCount = pending.size();
+                lastEventAt = System.currentTimeMillis();
+                lastEventOp = ev.optInt("operation");
+                lastEventTitle = ev.optString("title");
+                lastEventText = ev.optString("text");
                 Log.i("[实况] 已发送事件 key=" + en.getKey() + " op=" + ev.optInt("operation"));
             }
         }
@@ -731,5 +1079,160 @@ final class LiveWindowSide {
         if (b == null) return "";
         CharSequence cs = b.getCharSequence(key);
         return cs == null ? "" : cs.toString().trim();
+    }
+
+    static void fillStatus(org.json.JSONObject o) {
+        try {
+            o.put("installed", installed);
+            o.put("enabled", ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE));
+            o.put("amapEnabled", ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE_AMAP));
+            o.put("genericEnabled", ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE_GENERIC));
+            o.put("activeCount", activeCount);
+            o.put("pendingCount", pendingCount);
+            o.put("lastEventAt", lastEventAt);
+            o.put("lastEventOp", lastEventOp);
+            o.put("lastEventTitle", lastEventTitle);
+            o.put("lastEventText", lastEventText);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isBlockedKey(String key) {
+        if (!ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE)) return true;
+        if (key != null && key.startsWith("bcbx:amap:")) {
+            return !ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE_AMAP);
+        }
+        if (key != null && key.startsWith("bcbx:seed:")) {
+            return !ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE_GENERIC);
+        }
+        return false;
+    }
+
+    /** 配置变化后在 worker 线程收尾：丢弃被关闭来源的待发事件，并给已显示卡片发 op=2。 */
+    private static void reconcileConfig() {
+        try {
+            for (Iterator<Map.Entry<String, JSONObject>> it = pending.entrySet().iterator(); it.hasNext(); ) {
+                Map.Entry<String, JSONObject> en = it.next();
+                if (en.getValue().optInt("operation", 0) != 2 && isBlockedKey(en.getKey())) {
+                    it.remove();
+                    Log.i("[实况] 配置关闭，丢弃待发事件 key=" + en.getKey());
+                }
+            }
+            for (String key : new ArrayList<String>(active.keySet())) {
+                if (!isBlockedKey(key)) continue;
+                JSONObject ev = active.get(key);
+                if (ev == null) continue;
+                pending.put(key, new JSONObject(ev.toString())
+                        .put("operation", 2).put("atMs", System.currentTimeMillis()));
+                Log.i("[实况] 配置关闭，结束活动卡片 key=" + key);
+            }
+            for (Iterator<Map.Entry<String, String>> it = sidToKey.entrySet().iterator(); it.hasNext(); ) {
+                Map.Entry<String, String> en = it.next();
+                if (!isBlockedKey(en.getValue())) continue;
+                Runnable r = pendingEnds.remove(en.getKey());
+                if (r != null && worker != null) worker.removeCallbacks(r);
+                it.remove();
+            }
+            pendingCount = pending.size();
+            flush();
+        } catch (Throwable t) {
+            Log.i("[实况] reconcileConfig 异常: " + t);
+        }
+    }
+
+    private static final Runnable DEBUG_PERSIST = new Runnable() {
+        public void run() {
+            synchronized (DEBUG_LOCK) {
+                debugPersistScheduled = false;
+                if (debugDirty) persistDebugLocked();
+            }
+        }
+    };
+
+    private static void initDebugStore(Context c) {
+        synchronized (DEBUG_LOCK) {
+            try {
+                if (debugFile == null) debugFile = new File(c.getFilesDir(), "bcbx_live_debug.json");
+                if (debugFile.exists() && debugFile.length() > 0) {
+                    String s = new String(Files.readAllBytes(debugFile.toPath()), StandardCharsets.UTF_8);
+                    JSONArray arr = new JSONArray(s);
+                    debugRecords = arr;
+                    while (debugRecords.length() > DEBUG_MAX) debugRecords.remove(0);
+                }
+            } catch (Throwable t) {
+                Log.i("[实况] 读取调试记录失败: " + t);
+                debugRecords = new JSONArray();
+            }
+        }
+    }
+
+    private static void recordDebug(String channel, String pkg, String key, String title, String text,
+                                    int progress, int op, String raw, String status, String reason) {
+        try {
+            if (debugFile == null && ctx != null) initDebugStore(ctx);
+            if (raw != null && raw.length() > DEBUG_RAW_MAX) {
+                raw = raw.substring(0, DEBUG_RAW_MAX) + "…(truncated)";
+            }
+            long now = System.currentTimeMillis();
+            JSONObject r = new JSONObject();
+            r.put("id", now + "-" + (++debugSeq));
+            r.put("time", now);
+            r.put("channel", channel == null ? "" : channel);
+            r.put("pkg", pkg == null ? "" : pkg);
+            r.put("key", key == null ? "" : key);
+            r.put("title", title == null ? "" : title);
+            r.put("text", text == null ? "" : text);
+            r.put("progress", progress);
+            r.put("op", op);
+            r.put("raw", raw == null ? "" : raw);
+            r.put("status", status == null ? "" : status);
+            r.put("reason", reason == null ? "" : reason);
+            synchronized (DEBUG_LOCK) {
+                debugRecords.put(r);
+                while (debugRecords.length() > DEBUG_MAX) debugRecords.remove(0);
+                debugDirty = true;
+                if (!debugPersistScheduled && worker != null) {
+                    debugPersistScheduled = true;
+                    worker.postDelayed(DEBUG_PERSIST, 1500L);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void persistDebugLocked() {
+        try {
+            if (debugFile == null) return;
+            byte[] data = debugRecords.toString().getBytes(StandardCharsets.UTF_8);
+            File tmp = new File(debugFile.getParentFile(), debugFile.getName() + ".tmp");
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(data);
+            }
+            if (!tmp.renameTo(debugFile)) {
+                Files.write(debugFile.toPath(), data);
+                tmp.delete();
+            }
+            debugDirty = false;
+        } catch (Throwable t) {
+            Log.i("[实况] 保存调试记录失败: " + t);
+        }
+    }
+
+    static JSONArray debugRecordsSnapshot() {
+        synchronized (DEBUG_LOCK) {
+            try {
+                return new JSONArray(debugRecords.toString());
+            } catch (Throwable t) {
+                return new JSONArray();
+            }
+        }
+    }
+
+    static void clearDebugRecords() {
+        synchronized (DEBUG_LOCK) {
+            debugRecords = new JSONArray();
+            debugDirty = true;
+            persistDebugLocked();
+        }
     }
 }

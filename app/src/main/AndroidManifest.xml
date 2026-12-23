@@ -5,12 +5,19 @@
     package="dev.bcbcoloros"
     platformBuildVersionCode="36"
     platformBuildVersionName="16">
-    <application android:allowBackup="false" android:debuggable="true"
+    <application android:allowBackup="false"
         android:extractNativeLibs="false" android:label="@string/app_name">
         <meta-data android:name="xposedmodule" android:value="true"/>
         <meta-data android:name="xposeddescription" android:value="@string/xposed_desc"/>
         <meta-data android:name="xposedminversion" android:value="82"/>
         <meta-data android:name="xposedscope" android:resource="@array/xposed_scope"/>
+        <activity android:name=".MainActivity" android:exported="true" android:theme="@style/AppTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".MoonDebugActivity" android:exported="false" android:theme="@style/AppTheme"/>
         <!-- v0.6 健康数据中转队列（进程内 UID 校验，见 HealthQueueProvider） -->
         <provider android:name=".HealthQueueProvider"
             android:authorities="dev.bcbcoloros.healthqueue"

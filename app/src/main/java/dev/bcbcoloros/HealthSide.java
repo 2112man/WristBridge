@@ -3,7 +3,6 @@ package dev.bcbcoloros;
 import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
@@ -14,7 +13,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class HealthSide {
     private static volatile Context appCtx;
     private static final AtomicBoolean DONE = new AtomicBoolean(false);
-    static volatile int batteryLevel = -1;
     private static final AtomicInteger BAT_LOG = new AtomicInteger(0);
     private static final AtomicInteger DIAG = new AtomicInteger(0);
     private static final AtomicInteger CONN_LOG = new AtomicInteger(0);
@@ -38,6 +36,13 @@ final class HealthSide {
                         // v0.6 健康数据采集：华为 HiHealth 数据落库时捕获
                         HuaweiCapture.install(HealthSide.appCtx, lp.classLoader);
                     }
+                    if ("com.huawei.health".equals(lp.processName)) {
+                        StatusCenter.register(HealthSide.appCtx, "huawei_main");
+                    } else if ("com.huawei.health:DaemonService".equals(lp.processName)) {
+                        StatusCenter.register(HealthSide.appCtx, "huawei_daemon");
+                    } else if ("com.huawei.health:PhoneService".equals(lp.processName)) {
+                        StatusCenter.register(HealthSide.appCtx, "huawei_phone");
+                    }
                 }
             }
         });
@@ -54,6 +59,10 @@ final class HealthSide {
                 int act = in.getIntExtra("action", 0);
                 Log.i("[闹钟] 手环操作 notifId=" + id + " action=" + act);
                 if (id <= 0 || id >= 100000) {
+                    return;
+                }
+                if (!ConfigCenter.isEnabled(ConfigCenter.KEY_ALARM_LINK)) {
+                    Log.i("[闹钟] 闹钟联动已关闭，忽略手环结束/贪睡操作");
                     return;
                 }
                 if (act == 2) {
@@ -90,7 +99,6 @@ final class HealthSide {
             protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
                 int level = ((Integer) p.args[1]).intValue();
                 if (level >= 0 && level <= 100) {
-                    HealthSide.batteryLevel = level;
                     if (HealthSide.BAT_LOG.incrementAndGet() <= 5) {
                         Log.i("手环电量 " + level + "%");
                     }
@@ -111,8 +119,10 @@ final class HealthSide {
                 if ("bandclock_remote_dnd".equals(key)) {
                     String op = CommandParser.parse((String) p.args[1], false);
                     Log.i("远程通知回复命中 key，解析为 op=" + op);
-                    if (op != null) {
+                    if (op != null && HealthSide.isOpAllowed(op)) {
                         HealthSide.send(op);
+                    } else if (op != null) {
+                        Log.i("功能开关已关闭，忽略指令 op=" + op);
                     }
                     p.setResult(null);
                 }
@@ -122,6 +132,11 @@ final class HealthSide {
             protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
                 String op = CommandParser.parse((String) p.args[1], true);
                 if (op == null) {
+                    return;
+                }
+                if (!HealthSide.isOpAllowed(op)) {
+                    Log.i("快捷回复命中指令但功能开关已关闭 op=" + op);
+                    p.setResult(null);
                     return;
                 }
                 String pkg = "?";
@@ -147,12 +162,46 @@ final class HealthSide {
                 public void onReceive(Context context, Intent i) {
                     try {
                         if (i == null) return;
+                        String debugId = i.getStringExtra("debug_id");
+                        String debugNonce = i.getStringExtra("debug_nonce");
                         String json = i.getStringExtra("json");
-                        if (json == null || json.length() == 0) return;
+                        if (json == null || json.length() == 0) {
+                            sendDebugResult(context, debugId, debugNonce, false, "事件为空");
+                            return;
+                        }
+                        if (json.length() > 8192) {
+                            Log.i("[实况] 拒绝超长事件 len=" + json.length());
+                            sendDebugResult(context, debugId, debugNonce, false, "事件过长");
+                            return;
+                        }
+                        org.json.JSONObject ev;
+                        try {
+                            ev = new org.json.JSONObject(json);
+                        } catch (Throwable bad) {
+                            Log.i("[实况] 拒绝非法 JSON");
+                            sendDebugResult(context, debugId, debugNonce, false, "JSON 非法");
+                            return;
+                        }
                         // v0.9.11：getSentFromPackage/getSentFromUid 在 ColorOS 17 上返回空，改用内部口令校验
                         String tk = i.getStringExtra(Constants.MOON_TOKEN_KEY);
                         if (!Constants.MOON_TOKEN.equals(tk)) {
-                            Log.i("[实况] 拒绝未授权事件 tk=" + tk);
+                            Log.i("[实况] 拒绝未授权事件");
+                            sendDebugResult(context, debugId, debugNonce, false, "口令校验失败");
+                            return;
+                        }
+                        int op = ev.optInt("notification.live.operation", 0);
+                        String key = ev.optString("notificationKey", "");
+                        boolean allowed = op == 2 || ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE);
+                        if (allowed && op != 2) {
+                            if (key.startsWith("bcbx:amap:")) {
+                                allowed = ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE_AMAP);
+                            } else if (key.startsWith("bcbx:seed:")) {
+                                allowed = ConfigCenter.isEnabled(ConfigCenter.KEY_LIVE_GENERIC);
+                            }
+                        }
+                        if (!allowed) {
+                            Log.i("[实况] 功能开关已关闭，忽略事件 op=" + op + " key=" + key);
+                            sendDebugResult(context, debugId, debugNonce, false, "实况窗开关已关闭");
                             return;
                         }
                         String from = "systemui";
@@ -163,8 +212,15 @@ final class HealthSide {
                         svc.putExtra("LIVE_NOTIFICATION_PUSH_JSON_STRING", json);
                         Object comp = c.startService(svc);
                         Log.i("[实况] 已提交华为健康推送 from=" + from + " len=" + json.length() + " comp=" + (comp != null));
+                        sendDebugResult(context, debugId, debugNonce, comp != null,
+                                comp != null ? "已提交华为健康" : "华为 startService 返回 null");
                     } catch (Throwable t) {
                         Log.i("[实况] 实况窗推送失败: " + t);
+                        try {
+                            sendDebugResult(context, i == null ? null : i.getStringExtra("debug_id"),
+                                    i == null ? null : i.getStringExtra("debug_nonce"), false, "推送异常: " + t);
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
             };
@@ -172,6 +228,20 @@ final class HealthSide {
             Log.i("[实况] 华为侧实况窗推送接收器已注册");
         } catch (Throwable t) {
             Log.i("[实况] installMoonPush 失败: " + t);
+        }
+    }
+
+    private static void sendDebugResult(Context ctx, String debugId, String debugNonce, boolean ok, String msg) {
+        if (ctx == null || debugId == null || debugId.length() == 0) return;
+        try {
+            Intent r = new Intent(StatusCenter.ACTION_MOON_RESULT);
+            r.setPackage("dev.bcbcoloros");
+            r.putExtra("debug_id", debugId);
+            r.putExtra("debug_nonce", debugNonce);
+            r.putExtra("ok", ok);
+            r.putExtra("msg", msg);
+            ctx.sendBroadcast(r);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -185,6 +255,17 @@ final class HealthSide {
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static boolean isOpAllowed(String op) {
+        if (op == null) return false;
+        if (Constants.OP_TOGGLE_DND.equals(op) || op.startsWith("DND_")) {
+            return ConfigCenter.isEnabled(ConfigCenter.KEY_ALLOW_DND);
+        }
+        if (Constants.OP_TOGGLE_HOTSPOT.equals(op) || op.startsWith("HOTSPOT_")) {
+            return ConfigCenter.isEnabled(ConfigCenter.KEY_ALLOW_HOTSPOT);
+        }
+        return true;
     }
 
     private static void hookQuiet(ClassLoader cl, String cls, String method, XC_MethodHook cb, Object... types) {
@@ -204,6 +285,10 @@ final class HealthSide {
     }
 
     static void sendClock(String op) {
+        if (!ConfigCenter.isEnabled(ConfigCenter.KEY_ALARM_LINK)) {
+            Log.i("[闹钟] 闹钟联动已关闭，不发送 " + op);
+            return;
+        }
         Intent i = new Intent("dev.bcbcoloros.ALARM_CMD");
         i.setPackage("com.coloros.alarmclock");
         i.putExtra("op", op);
@@ -213,6 +298,10 @@ final class HealthSide {
     }
 
     static void send(String op) {
+        if (!isOpAllowed(op)) {
+            Log.i("功能开关已关闭，不执行 op=" + op);
+            return;
+        }
         Intent i = new Intent("dev.bcbcoloros.BAND_ACTION");
         i.setPackage("android");
         i.putExtra("op", op);
@@ -222,26 +311,6 @@ final class HealthSide {
     }
 
     static boolean broadcastShared(Intent i) {
-        Context c = appCtx;
-        if (c == null) {
-            Log.i("没有 Context，无法发送广播");
-            return false;
-        }
-        Bundle opts = null;
-        try {
-            Class<?> bo = Class.forName("android.app.BroadcastOptions");
-            Object o = bo.getMethod("makeBasic").invoke(null);
-            bo.getMethod("setShareIdentityEnabled", Boolean.TYPE).invoke(o, true);
-            opts = (Bundle) bo.getMethod("toBundle").invoke(o);
-        } catch (Throwable t) {
-            Log.i("无法开启共享身份（接收方会拒绝）: " + t);
-        }
-        try {
-            c.sendBroadcast(i, null, opts);
-            return true;
-        } catch (Throwable t2) {
-            Log.i("发送广播失败: " + t2);
-            return false;
-        }
+        return Shared.broadcast(appCtx, i);
     }
 }

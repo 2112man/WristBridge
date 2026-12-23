@@ -24,6 +24,10 @@ final class MoonPayload {
         int progress = ev.optInt("progress", -1);
         String title = ev.optString("title");
         String text = ev.optString("text");
+        // 可选：调试注入的进度可视化模板（如高德打车 TAXI）。普通卡片保持 OTHER / 文本类型。
+        String event = ev.optString("event", "");
+        if (event == null || event.length() == 0) event = "OTHER";
+        int liveType = ev.optInt("liveType", progress >= 0 ? 3 : 1);
         JSONObject feature = new JSONObject();
         if (progress >= 0) {
             feature.put("notification.live.feature.progressType", 0)
@@ -39,8 +43,8 @@ final class MoonPayload {
                 .put("title", title)
                 .put("text", text)
                 .put("notification.live.operation", op)
-                .put("notification.live.type", progress >= 0 ? 3 : 1)
-                .put("notification.live.event", "OTHER")
+                .put("notification.live.type", liveType)
+                .put("notification.live.event", event)
                 .put("notification.live.titleOverlay", title)
                 .put("notification.live.contentOverlay", text)
                 .put("notification.live.feature", feature)

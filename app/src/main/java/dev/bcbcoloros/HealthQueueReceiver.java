@@ -6,71 +6,73 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.sqlite.SQLiteDatabase;
+import android.os.Process;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/**
- * v0.6.2 队列接收入口（运行在 dev.bcbcoloros 自身进程，不依赖 Xposed）：
- * 华为健康进程用带共享身份的广播把采集批发送过来，这里写入中转队列 DB。
- * 队列 DB 文件与 HealthQueueProvider 共用同一个 bcbx_queue.db。
- * 只接受 UID 属于 com.huawei.health 的发送方（API 34+ getSentFromUid）。
- */
+/* JADX INFO: loaded from: classes2.dex */
 public class HealthQueueReceiver extends BroadcastReceiver {
-
-    @Override
+    @Override // android.content.BroadcastReceiver
     public void onReceive(Context context, Intent intent) {
+        String batch;
+        if (intent == null || context == null) {
+            return;
+        }
         try {
-            if (intent == null || context == null) return;
-            if (!Constants.ACTION_HEALTH_RECORD.equals(intent.getAction())) return;
-            if (!trustedSender(context)) return;
-            String batch = intent.getStringExtra("batch");
-            if (batch == null || batch.length() == 0) return;
-            JSONArray arr = new JSONArray(batch);
-            SQLiteDatabase db = context.openOrCreateDatabase("bcbx_queue.db", Context.MODE_PRIVATE, null);
-            try {
-                db.execSQL("CREATE TABLE IF NOT EXISTS queue("
-                        + "_id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                        + "ts INTEGER,"
-                        + "type INTEGER,"
-                        + "payload TEXT,"
-                        + "state INTEGER DEFAULT 0)");
-                db.beginTransaction();
+            if ("dev.bcbcoloros.HEALTH_RECORD".equals(intent.getAction()) && trustedSender(context) && (batch = intent.getStringExtra("batch")) != null && batch.length() != 0) {
+                JSONArray arr = new JSONArray(batch);
+                SQLiteDatabase db = context.openOrCreateDatabase("bcbx_queue.db", 0, null);
                 try {
+                    db.execSQL("CREATE TABLE IF NOT EXISTS queue(_id INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,type INTEGER,payload TEXT,state INTEGER DEFAULT 0)");
+                    db.beginTransaction();
                     for (int i = 0; i < arr.length(); i++) {
-                        JSONObject o = arr.optJSONObject(i);
-                        if (o == null) continue;
-                        ContentValues cv = new ContentValues();
-                        cv.put("ts", System.currentTimeMillis());
-                        cv.put("type", o.optInt("t", 0));
-                        cv.put("payload", o.toString());
-                        cv.put("state", 0);
-                        db.insert("queue", null, cv);
+                        try {
+                            JSONObject o = arr.optJSONObject(i);
+                            if (o != null) {
+                                ContentValues cv = new ContentValues();
+                                cv.put("ts", Long.valueOf(System.currentTimeMillis()));
+                                cv.put("type", Integer.valueOf(o.optInt("t", 0)));
+                                cv.put("payload", o.toString());
+                                cv.put("state", (Integer) 0);
+                                db.insert("queue", null, cv);
+                            }
+                        } catch (Throwable th) {
+                            db.endTransaction();
+                            throw th;
+                        }
                     }
                     db.setTransactionSuccessful();
-                } finally {
                     db.endTransaction();
+                    db.close();
+                } catch (Throwable th2) {
+                    db.close();
+                    throw th2;
                 }
-            } finally {
-                db.close();
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable th3) {
         }
     }
 
     private boolean trustedSender(Context context) {
         try {
             int uid = getSentFromUid();
-            if (uid < 0) return false;
-            if (uid == android.os.Process.myUid()) return true;
+            if (uid < 0) {
+                return false;
+            }
+            if (uid == Process.myUid()) {
+                return true;
+            }
             PackageManager pm = context.getPackageManager();
             String[] pkgs = pm.getPackagesForUid(uid);
             if (pkgs != null) {
                 for (String p : pkgs) {
-                    if ("com.huawei.health".equals(p)) return true;
+                    if ("com.huawei.health".equals(p)) {
+                        return true;
+                    }
                 }
             }
             return false;
-        } catch (Throwable t) {
+        } catch (Throwable th) {
             return false;
         }
     }

@@ -9,6 +9,14 @@ captures/
 .externalNativeBuild/
 .cxx/
 
+# signing / local-only
+keystore/
+*.jks
+*.keystore
+
+# local deliverables (release assets go to GitHub Releases)
+deliverables*/
+
 # OS / editor
 .DS_Store
 Thumbs.db

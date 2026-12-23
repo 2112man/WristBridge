@@ -50,6 +50,7 @@ final class ClockSide {
                 } catch (Throwable t) {
                     Log.i("[时钟] 安装失败: " + t);
                 }
+                StatusCenter.register(appCtx, "alarmclock");
             }
         });
     }
@@ -58,6 +59,7 @@ final class ClockSide {
         safe("命令接收器", new Runnable() { public void run() { registerCmdReceiver(); } });
         safe("响铃开始", new Runnable() { public void run() { hookRingStart(); } });
         safe("响铃结束", new Runnable() { public void run() { hookStateMethods(); } });
+        safe("倒计时实况窗", new Runnable() { public void run() { ClockCountdown.install(appCtx); } });
         Log.i("[时钟] 已安装（stop=" + (stopM != null) + " snooze=" + (snoozeM != null) + "）");
     }
 
@@ -153,6 +155,7 @@ final class ClockSide {
 
     private static void notifyRing(String event, Object t7) {
         try {
+            if (!ConfigCenter.isEnabled(ConfigCenter.KEY_ALARM_LINK)) return;
             long id = idOf(t7);
             long time = XposedHelpers.getLongField(t7, "j");
             if ("START".equals(event)) {

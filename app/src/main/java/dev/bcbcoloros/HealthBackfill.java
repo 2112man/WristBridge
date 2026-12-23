@@ -196,6 +196,10 @@ final class HealthBackfill {
     }
 
     private static void run(int days, boolean force) {
+        if (!ConfigCenter.isEnabled(ConfigCenter.KEY_HEALTH)) {
+            Log.i("[回填] 健康同步总开关已关闭，跳过回填");
+            return;
+        }
         if (!RUNNING.compareAndSet(false, true)) {
             Log.i("[回填] 已有回填在跑，忽略本次");
             return;
@@ -249,10 +253,13 @@ final class HealthBackfill {
             Log.i("[回填] 完成 days=" + days + " 成功 " + okDays + " 跳过 " + skipDays + " 失败 " + failDays);
             // v0.8.6：HRV 整段窗口端点必须严格用同一个 now 时刻计算——两次 currentTimeMillis
             // 会差几毫秒，窗口变成 30 天+几毫秒，刚好越过服务端 30 天上限被拒返回空。
+            // 华为 HRV 查询硬上限 30 天；days 大于 30 时只读最近 30 天，避免整段查询直接被拒。
+            int hrvDays = Math.min(days, 30);
             long hrvNow = System.currentTimeMillis();
             boolean hrvOk = readRange(api, cOpt, cListener, TYPES_HRV,
-                    hrvNow - (long) days * 86400000L, hrvNow, 0, "HRV全段");
-            Log.i("[回填] HRV 全段读取结果=" + hrvOk);
+                    hrvNow - (long) hrvDays * 86400000L, hrvNow, 0, "HRV全段");
+            Log.i("[回填] HRV 全段读取结果=" + hrvOk + " days=" + hrvDays
+                    + (hrvDays != days ? "（已限制到 30 天上限，请求 " + days + " 天）" : ""));
         } catch (Throwable t) {
             Log.i("[回填] 异常: " + t);
         } finally {
@@ -266,7 +273,9 @@ final class HealthBackfill {
         boolean b = readRange(api, cOpt, cListener, TYPES_SLEEP,
                 dStart + 12 * 3600000L, dStart + 36 * 3600000L, ymd, "睡眠");
         Log.i("[回填] " + ymd + " 结果 点=" + a + " 睡眠=" + b);
-        return a || b;
+        // 两条读取都正常完成（允许某类当天确实 0 条）才算这一天回填成功；
+        // 任何一条超时/异常都不能写 bf_ 标记，否则以后非 force 回填会永久跳过缺失的那一类数据。
+        return a && b;
     }
 
     private static boolean readRange(Object api, Class<?> cOpt, Class<?> cListener,
@@ -359,9 +368,9 @@ final class HealthBackfill {
                 t = 500044;
             }
             if (!HuaweiCapture.wanted(t)) return false;
-            long s = ((Long) XposedHelpers.callMethod(d, "getStartTime")).longValue();
-            long e = ((Long) XposedHelpers.callMethod(d, "getEndTime")).longValue();
-            double v = ((Double) XposedHelpers.callMethod(d, "getValue")).doubleValue();
+            long s = ((Number) XposedHelpers.callMethod(d, "getStartTime")).longValue();
+            long e = ((Number) XposedHelpers.callMethod(d, "getEndTime")).longValue();
+            double v = ((Number) XposedHelpers.callMethod(d, "getValue")).doubleValue();
             String m = null;
             try {
                 Object r = XposedHelpers.callMethod(d, "getMetaData");
