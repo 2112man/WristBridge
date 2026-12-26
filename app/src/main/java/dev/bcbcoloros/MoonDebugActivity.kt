@@ -8,7 +8,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Bundle
 import android.widget.Toast
+import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
@@ -30,6 +32,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,6 +42,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import kotlin.coroutines.cancellation.CancellationException
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
@@ -141,6 +147,10 @@ class MoonDebugActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, R.anim.slide_in_right, R.anim.slide_out_left)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, R.anim.slide_in_left, R.anim.slide_out_right)
+        }
         enableEdgeToEdge()
         loadHistory()
         configState = ConfigCenter.readAll(this)
@@ -151,8 +161,45 @@ class MoonDebugActivity : ComponentActivity() {
         registerReceiver(debugReceiver, filter, Context.RECEIVER_EXPORTED)
         setContent {
             CouiTheme {
-                DebugScreen()
+                val backProgress = remember { mutableFloatStateOf(0f) }
+                val view = androidx.compose.ui.platform.LocalView.current
+                CouiBackGestureTracking()
+                PredictiveBackHandler { progress ->
+                    try {
+                        progress.collect { event ->
+                            backProgress.floatValue = backGestureFraction(event, view.width.toFloat())
+                        }
+                        if (android.os.Build.VERSION.SDK_INT >= 34) {
+                            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+                        }
+                        finish()
+                    } catch (cancel: CancellationException) {
+                        backProgress.floatValue = 0f
+                        throw cancel
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val p = backProgress.floatValue
+                            translationX = p * size.width
+                            clip = p > 0.001f
+                            shape = RoundedCornerShape(28.dp)
+                            shadowElevation = if (p > 0.001f) 18f else 0f
+                        },
+                ) {
+                    DebugScreen()
+                }
             }
+        }
+    }
+
+    override fun finish() {
+        super.finish()
+        if (android.os.Build.VERSION.SDK_INT < 34) {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(R.anim.slide_in_left, R.anim.slide_out_right)
         }
     }
 
@@ -499,13 +546,8 @@ class MoonDebugActivity : ComponentActivity() {
             topBar = {
                 TopAppBar(
                     title = { Text(text = "实况窗调试", kind = CouiTextKind.TopBar) },
-                    actions = {
-                        TopAppBarButtonGroup {
-                            TopAppBarButton(onClick = { finish() }, text = true) {
-                                Text(text = "返回", kind = CouiTextKind.Button)
-                            }
-                        }
-                    },
+                    navigationIcon = { CouiBackButton(onBack = { finish() }) },
+                    actions = {},
                 )
             },
         ) { padding ->

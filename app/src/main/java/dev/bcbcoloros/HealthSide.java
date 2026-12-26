@@ -1,8 +1,10 @@
 package dev.bcbcoloros;
 
 import android.app.Application;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.service.notification.StatusBarNotification;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
@@ -12,6 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 final class HealthSide {
     private static volatile Context appCtx;
+    private static volatile ClassLoader appCl;
     private static final AtomicBoolean DONE = new AtomicBoolean(false);
     private static final AtomicInteger BAT_LOG = new AtomicInteger(0);
     private static final AtomicInteger DIAG = new AtomicInteger(0);
@@ -20,11 +23,16 @@ final class HealthSide {
     private HealthSide() {
     }
 
+    static Context appContext() {
+        return appCtx;
+    }
+
     static void hook(final XC_LoadPackage.LoadPackageParam lp) {
         XposedHelpers.findAndHookMethod(Application.class, "onCreate", new XC_MethodHook() {
             protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
                 if (HealthSide.DONE.compareAndSet(false, true)) {
                     HealthSide.appCtx = (Context) p.thisObject;
+                    HealthSide.appCl = lp.classLoader;
                     HealthSide.install(lp.classLoader);
                     if ("com.huawei.health".equals(lp.processName)) {
                         // v0.9.5 实况窗：接收 SystemUI 转来的流体云事件，用华为健康自己的服务推给设备
@@ -72,41 +80,28 @@ final class HealthSide {
                 }
             }
         }, Intent.class, Integer.TYPE, Integer.TYPE);
-        hookQuiet(cl, "ngk", "b", new XC_MethodHook() {
+        XC_MethodHook connHook = new XC_MethodHook() {
             protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
-                try {
-                    int st = ((Integer) p.args[1]).intValue();
-                    Object di = p.args[0];
-                    String rel = HealthSide.strOf(di, "getRelationship");
-                    String nm = HealthSide.strOf(di, "getDeviceName");
-                    if (HealthSide.CONN_LOG.incrementAndGet() <= 20) {
-                        Log.i("[连接] ngk.b state=" + st + " relationship=" + rel
-                                + " nameLen=" + (nm == null ? -1 : nm.length()));
-                    }
-                    if (rel == null || rel.isEmpty() || rel.toLowerCase().contains("main")) {
-                        if (st == 2) {
-                            MdBridge.onConnection(true, nm);
-                        } else if (st == 3 || st == 4) {
-                            MdBridge.onConnection(false, nm);
-                        }
-                    }
-                } catch (Throwable t) {
-                    Log.i("[连接] 处理失败: " + t);
-                }
+                HealthSide.onConnectionEvent(p.args[0], p.args[1] instanceof Integer ? ((Integer) p.args[1]).intValue() : -1);
             }
-        }, "com.huawei.health.devicemgr.business.entity.DeviceInfo", Integer.TYPE);
-        hookQuiet(cl, "nci", "e", new XC_MethodHook() {
+        };
+        // 17.0.11.300 及以前：ngk.b(DeviceInfo, int)
+        hookQuiet(cl, "ngk", "b", connHook,
+                "com.huawei.health.devicemgr.business.entity.DeviceInfo", Integer.TYPE);
+        // 17.0.11.310：mpf.a(DeviceInfo, int, DeviceStatusParam)
+        hookQuiet(cl, "mpf", "a", connHook,
+                "com.huawei.health.devicemgr.business.entity.DeviceInfo", Integer.TYPE,
+                "com.huawei.datatype.DeviceStatusParam");
+        XC_MethodHook batteryHook = new XC_MethodHook() {
             protected void afterHookedMethod(XC_MethodHook.MethodHookParam p) {
-                int level = ((Integer) p.args[1]).intValue();
-                if (level >= 0 && level <= 100) {
-                    if (HealthSide.BAT_LOG.incrementAndGet() <= 5) {
-                        Log.i("手环电量 " + level + "%");
-                    }
-                    BatteryNotifier.update(HealthSide.appCtx, level);
-                    MdBridge.onBattery(level);
-                }
+                HealthSide.onBatteryEvent((String) p.args[0], ((Integer) p.args[1]).intValue(), true);
             }
-        }, String.class, Integer.TYPE);
+        };
+        // 旧版 nci.e / 新版 nci.b，签名都是 (String mac, int level)
+        hookQuiet(cl, "nci", "e", batteryHook, String.class, Integer.TYPE);
+        hookQuiet(cl, "nci", "b", batteryHook, String.class, Integer.TYPE);
+        HealthSide.installBatteryReceiver();
+        HealthSide.syncBatteryFromCache();
         hookQuiet(cl, "oeb", "d", new XC_MethodHook() {
             protected void beforeHookedMethod(XC_MethodHook.MethodHookParam p) {
                 String key = (String) p.args[0];
@@ -243,6 +238,119 @@ final class HealthSide {
             ctx.sendBroadcast(r);
         } catch (Throwable ignored) {
         }
+    }
+
+    private static void onConnectionEvent(Object deviceInfo, int state) {
+        try {
+            if (deviceInfo == null) return;
+            String rel = strOf(deviceInfo, "getRelationship");
+            String nm = strOf(deviceInfo, "getDeviceName");
+            if (CONN_LOG.incrementAndGet() <= 20) {
+                Log.i("[连接] state=" + state + " relationship=" + rel
+                        + " nameLen=" + (nm == null ? -1 : nm.length()));
+            }
+            if (rel == null || rel.isEmpty() || rel.toLowerCase().contains("main")) {
+                if (state == 2) {
+                    MdBridge.onConnection(true, nm);
+                } else if (state == 3 || state == 4) {
+                    MdBridge.onConnection(false, nm);
+                }
+            }
+        } catch (Throwable t) {
+            Log.i("[连接] 处理失败: " + t);
+        }
+    }
+
+    private static void installBatteryReceiver() {
+        if (appCtx == null) return;
+        try {
+            BroadcastReceiver r = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) return;
+                    if (!"com.huawei.bone.action.BATTERY_LEVEL".equals(intent.getAction())) return;
+                    String mac = intent.getStringExtra("DEVICE_MAC");
+                    int level = intent.getIntExtra("BATTERY_LEVEL", -1);
+                    onBatteryEvent(mac, level, true);
+                }
+            };
+            IntentFilter filter = new IntentFilter("com.huawei.bone.action.BATTERY_LEVEL");
+            appCtx.registerReceiver(r, filter, Context.RECEIVER_EXPORTED);
+            Log.i("hook OK BATTERY_LEVEL receiver");
+        } catch (Throwable t) {
+            Log.i("hook FAIL BATTERY_LEVEL receiver : " + t);
+        }
+    }
+
+    /** 状态页刷新时主动读华为健康缓存，避免只等下一次电量回调。 */
+    static void syncBatteryFromCache() {
+        try {
+            if (appCl == null || appCtx == null) return;
+            Class<?> nci = XposedHelpers.findClassIfExists("nci", appCl);
+            if (nci == null) return;
+            String mac = ConfigCenter.readBandMac(appCtx);
+            int level = readCachedBattery(nci, mac);
+            if (level < 0 || level > 100) {
+                String compact = mac.replace(":", "");
+                if (!compact.equals(mac)) level = readCachedBattery(nci, compact);
+            }
+            if (level >= 0 && level <= 100) {
+                onBatteryEvent(mac, level, false);
+            }
+        } catch (Throwable t) {
+            Log.i("读取电量缓存失败: " + t);
+        }
+    }
+
+    private static int readCachedBattery(Class<?> nci, String id) {
+        // 新版 nci.c(String)，旧版 nci.b(String)
+        for (String method : new String[] {"c", "b"}) {
+            try {
+                Object v = XposedHelpers.callStaticMethod(nci, method, id);
+                if (v instanceof Integer) {
+                    int level = ((Integer) v).intValue();
+                    if (level >= 0 && level <= 100) return level;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return -1;
+    }
+
+    private static void onBatteryEvent(String deviceId, int level, boolean fromHook) {
+        if (level < 0 || level > 100) return;
+        if (!batteryIdMatches(deviceId)) {
+            if (BAT_LOG.incrementAndGet() <= 8) {
+                Log.i("忽略非目标设备电量 id=" + deviceId + " level=" + level);
+            }
+            return;
+        }
+        if (fromHook && BAT_LOG.incrementAndGet() <= 8) {
+            Log.i("手环电量 " + level + "% id=" + deviceId);
+        }
+        BatteryNotifier.update(appCtx, level);
+        MdBridge.onBattery(level, fromHook);
+    }
+
+    /** nci.e 的第一个参数是 DEVICE_MAC。能识别成 MAC 时必须对上当前匹配手环。 */
+    static boolean batteryIdMatches(String deviceId) {
+        if (deviceId == null || deviceId.isEmpty() || appCtx == null) return true;
+        String got = normalizeMac(deviceId);
+        if (got.length() != 12) return true;
+        String expect = normalizeMac(ConfigCenter.readBandMac(appCtx));
+        return expect.length() != 12 || expect.equals(got);
+    }
+
+    private static String normalizeMac(String raw) {
+        if (raw == null) return "";
+        StringBuilder sb = new StringBuilder(12);
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) {
+                sb.append(Character.toUpperCase(c));
+            }
+        }
+        return sb.toString();
     }
 
     static String strOf(Object o, String getter) {

@@ -61,6 +61,7 @@ final class MyDevicesSide {
     // 状态快照（由华为健康推送；也持久化到设备空间自己的 SharedPreferences）
     private static volatile boolean registered = false;
     private static volatile int battery = -1;
+    private static volatile long batteryAt = 0L;
     private static volatile boolean connected = false;
     private static volatile String name = "华为手环";
     private static volatile long connectTime = 0;
@@ -139,24 +140,35 @@ final class MyDevicesSide {
             @Override
             public void onReceive(Context c, Intent i) {
                 String from = null;
+                int senderUid = -1;
                 try {
                     from = (String) XposedHelpers.callMethod(this, "getSentFromPackage");
                 } catch (Throwable ignored) {
                 }
-                boolean ok = Constants.PKG_HEALTH.equals(from)
+                try {
+                    senderUid = ((Integer) XposedHelpers.callMethod(this, "getSentFromUid")).intValue();
+                } catch (Throwable ignored) {
+                }
+                boolean uidOk = false;
+                try {
+                    uidOk = senderUid >= 0 && senderUid == c.getPackageManager().getPackageUid(Constants.PKG_HEALTH, 0);
+                } catch (Throwable ignored) {
+                }
+                boolean ok = uidOk || Constants.PKG_HEALTH.equals(from)
                         || (Constants.DEBUG_ALLOW_SHELL
                         && Constants.DEBUG_TOKEN.equals(i.getStringExtra(Constants.EXTRA_TOKEN)));
                 if (!ok) {
-                    Log.i("[设备空间] 拒绝快照：发送方=" + from);
+                    Log.i("[设备空间] 拒绝快照：发送方=" + from + " uid=" + senderUid);
                     return;
                 }
                 int b = i.getIntExtra("battery", -1);
+                long batAt = i.getLongExtra("batteryAt", 0L);
                 boolean fresh = i.getBooleanExtra("fresh", false);
                 // 带 connected 就以它为准；只有“新电量”（手环在线才会有）时推断为已连接；定时补发不改变连接状态
                 boolean conn = i.hasExtra("connected") ? i.getBooleanExtra("connected", true)
                         : (fresh || !registered ? true : connected);
                 String n = i.getStringExtra("name");
-                apply(b, conn, n);
+                apply(b, batAt, conn, n);
             }
         };
         ctx.registerReceiver(r, new IntentFilter(Constants.ACTION_MD_SNAPSHOT), null, worker, Context.RECEIVER_EXPORTED);
@@ -244,8 +256,11 @@ final class MyDevicesSide {
         }
     }
 
-    private static void apply(int b, boolean conn, String n) {
+    private static void apply(int b, long batAt, boolean conn, String n) {
         int nb = (b >= 0 && b <= 100) ? b : battery;
+        long nbAt = (b >= 0 && b <= 100)
+                ? (batAt > 0 ? batAt : System.currentTimeMillis())
+                : batteryAt;
         String oldName = name;
         String bn = btBandName();
         if (bn != null && !bn.isEmpty()) {
@@ -255,6 +270,7 @@ final class MyDevicesSide {
         }
         boolean changed = nb != battery || conn != connected || !registered || !name.equals(oldName);
         battery = nb;
+        batteryAt = nbAt;
         if (conn && !connected) connectTime = System.currentTimeMillis();
         connected = conn;
         registered = true;
@@ -271,8 +287,8 @@ final class MyDevicesSide {
 
     private static void persist() {
         try {
-            prefs().edit().putBoolean("reg", true).putInt("bat", battery).putBoolean("conn", connected)
-                    .putString("name", name).putLong("ct", connectTime).apply();
+            prefs().edit().putBoolean("reg", true).putInt("bat", battery).putLong("batAt", batteryAt)
+                    .putBoolean("conn", connected).putString("name", name).putLong("ct", connectTime).apply();
         } catch (Throwable ignored) {
         }
     }
@@ -283,6 +299,7 @@ final class MyDevicesSide {
             if (p.getBoolean("reg", false)) {
                 registered = true;
                 battery = p.getInt("bat", -1);
+                batteryAt = p.getLong("batAt", 0L);
                 connected = p.getBoolean("conn", false); // 沿用最后一次已知的连接状态
                 name = p.getString("name", "华为手环");
                 connectTime = p.getLong("ct", 0);
@@ -295,6 +312,7 @@ final class MyDevicesSide {
         try {
             o.put("registered", registered);
             o.put("battery", battery);
+            o.put("batteryAt", batteryAt);
             o.put("connected", connected);
             o.put("name", name);
             o.put("connectTime", connectTime);

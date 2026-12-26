@@ -194,6 +194,7 @@ final class StatusCenter {
                 o.put("loaded", true);
                 HuaweiCapture.fillStatus(o);
                 RingBridge.fillStatus(o);
+                MdBridge.fillStatus(o);
             } else if ("huawei_main".equals(role) || "huawei_phone".equals(role)) {
                 o.put("loaded", true);
                 MdBridge.fillStatus(o);

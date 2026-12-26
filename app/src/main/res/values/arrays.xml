@@ -6,5 +6,6 @@
         <item>com.heytap.mydevices</item>
         <item>com.coloros.alarmclock</item>
         <item>com.heytap.health</item>
+        <item>com.android.systemui</item>
     </string-array>
 </resources>

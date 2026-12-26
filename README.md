@@ -2,18 +2,17 @@
 
 华为手环 × ColorOS 互联模块（LSPosed / Xposed）。把华为手环 11 Pro 和 ColorOS 17 手机打通：健康数据同步到 OPPO 健康、导航/流体云实况窗上腕、设备空间手环卡片、闹钟联动、手环回复控制勿扰/热点、电量通知与手机状态推送。
 
-**当前版本：v1.6.4（versionCode 58）**
+**当前版本：v1.7.5（versionCode 69）**
 
 > 个人自用项目，仅适配下文列出的环境。不同 ROM / App 版本混淆名可能变化，升级后需重新核对 hook 点。
 
-## v1.6.4 亮点
+## v1.7.5 亮点
 
-- **COUI 悬浮胶囊底部导航**：使用 `CouiNavigationBar` / `CouiNavigationItem` + COUI 图标，首页 / 功能 / 诊断 / 设置。
-- **折叠大标题**：`LargeTopAppBar` + `CouiTopAppBarDefaults.exitUntilCollapsedScrollBehavior()`；页面顶部为 HomeTitle 大字号，下滑收起，回到顶部展开。
-- **分层页面**：一级底部导航；「功能」是分类列表，进入后为二级设置页（顶栏返回）。
-- **诊断与日志**：环境体检、功能验证、诊断日志分享/保存。
-- **实况窗适配扩展**：哈啰单车（支付宝 Seedling）、高德打车仿真、LiveAlert（美团 / 淘宝闪购 / 滴滴仿真）、ColorOS 时钟倒计时。
-- **调试台**：高德导航 / 普通文本 / 进度条 / 多卡并行 / 高德打车 / 哈啰单车 / 美团 / 淘宝闪购 / 滴滴仿真，可查看最近捕获并重放。
+- **电量同步**：华为运动健康 17.0.11.310 后改接新 hook，并按匹配 MAC 过滤。
+- **COUI 页面**：首页 / 功能 / 诊断 / 设置可左右滑动；功能二级页为完整独立页面，带大标题和返回。
+- **预测式返回**：二级页左右边缘跟手返回，对照系统设置页的侧滑效果。
+- **下拉刷新**：打开应用、回到前台和停留期间自动刷新；顶部下拉仍可手动刷新。列表可从底部悬浮菜单下方穿过。
+- **体积**：release 打开 R8 与资源收缩，仅保留 `arm64-v8a`。
 
 ## 功能
 
@@ -28,11 +27,11 @@
 - **ColorOS 时钟倒计时**：读取 `com.coloros.alarmclock` 的 timer provider，15 秒刷新「剩余 mm:ss」+ 三段进度条。
 - **调试台**：`MoonDebugActivity` 模拟/闭环调试，带注入、最近捕获、历史记录、编辑重放。
 
-### UI（v1.6.4）
-- 首页：当前状态、手环状态。
-- 功能：健康同步 / 实况窗 / 系统联动 / 闹钟与通知（列表进入二级设置页）。
-- 诊断：环境体检（通知权限、电池优化、后台受限、未响应进程）、功能验证标记、模块诊断、日志导出。
-- 设置：设备匹配 MAC（高级；默认 MAC 可在 ConfigCenter 读取/修改）。
+### UI（v1.7.5）
+- 首页：手环名称、连接、电量，以及健康同步 / 实况窗 / 系统联动 / 闹钟概况。
+- 功能：按数据同步 / 实况窗 / 手机联动分组，进入后为完整二级页。
+- 诊断：环境体检、功能验证标记、模块诊断、日志导出。
+- 设置：设备匹配 MAC、电量常驻通知、相关应用和版本信息。
 
 ### 设备空间手环卡片
 - 在「设备空间」注入虚拟手环卡：官方样式图标（华为手环 11 Pro 黑色表带，1008×1008 透明图内嵌）、电量、连接状态。
@@ -50,15 +49,15 @@
 |---|---|
 | 手机 | OPPO PKT110，ColorOS 17（Android 17 / SDK 37），Root + LSPosed |
 | 手环 | 华为手环 11 Pro（HUAWEI Band 11 Pro） |
-| 华为运动健康 | 17.0.11.300（`com.huawei.health`） |
+| 华为运动健康 | 17.0.11.310（`com.huawei.health`） |
 | OPPO 健康 | 6.11.11（`com.heytap.health`） |
 | 设备空间 | 17.25.30（`com.heytap.mydevices`） |
 | 时钟 | 17.9.10（`com.coloros.alarmclock`） |
-| 模块 | 包名 `dev.bcbcoloros`，`versionName 1.6.4` / `versionCode 58` |
+| 模块 | 包名 `dev.bcbcoloros`，`versionName 1.7.5` / `versionCode 69` |
 
 ## 安装
 
-1. 安装 APK（Release 附件 `WristBridge-v1.6.4-coui.apk`）。
+1. 安装 APK（Release 附件 `WristBridge-v1.7.5.apk`）。
 2. 在 LSPosed 中启用 **WristBridge**，作用域勾选：
    - 系统框架（`android`）
    - 华为运动健康（`com.huawei.health`）
@@ -113,7 +112,10 @@ app/src/main/java/dev/bcbcoloros/
 ├── StatusCenter.java       状态页跨进程只读状态
 ├── ConfigCenter.java       跨进程开关（Settings.Global + 广播）
 ├── MoonDebugActivity.kt    实况窗调试台（模拟/捕获/重放）
-├── MainActivity.kt         COUI 状态页 + 底部导航 + 二级功能页
+├── MainActivity.kt         Activity 生命周期、状态广播、诊断导出
+├── StatusScreen.kt         四个一级页和功能二级页
+├── CouiNav.kt              COUI 页面骨架、二级页栈、预测式返回
+├── CouiPullRefresh.kt      COUI 下拉刷新
 ├── BandIconData.java       内嵌手环图标（1008×1008 PNG）
 ├── CommandParser.java      手环回复文本 → 指令
 ├── Shared.java / Log.java / Constants.java
@@ -121,7 +123,8 @@ app/src/main/java/dev/bcbcoloros/
 
 ## 版本历史
 
-- **v1.6.4** (58)：COUI 悬浮胶囊底部导航 + 折叠大标题；一级页 4 个 Tab；功能二级页。
+- **v1.7.5** (69)：电量 hook 适配华为健康 17.0.11.310；COUI 分页与预测式返回；下拉刷新与底栏穿透；R8 缩小安装包。
+- v1.6.4 (58)：COUI 悬浮胶囊底部导航 + 折叠大标题；一级页 4 个 Tab；功能二级页。
 - v1.6.1 (55)：主页面改造（顶部标签）；v1.6.2/1.6.3 中间迭代。
 - v1.6.0 (54)：诊断/日志导出、功能验证标记与自检、环境体检与快捷入口、设备匹配 MAC 可编辑。
 - v1.5.5 (53)：ColorOS 时钟倒计时实况窗。
@@ -138,18 +141,19 @@ app/src/main/java/dev/bcbcoloros/
 
 ## 文档
 
+- [v1.7.5 电量同步与 COUI 交互说明](docs/notes/WristBridge-v1.7.5-电量同步与COUI交互说明.md)
 - [v1.6.4 COUI 导航与大标题说明](docs/notes/WristBridge-v1.6.4-COUI导航与大标题说明.md)
 - [v1.6.3 底部导航与功能二级页说明](docs/notes/WristBridge-v1.6.3-底部导航与功能二级页说明.md)
 - [v1.6.0 诊断与体验增强说明](docs/notes/WristBridge-v1.6.0-诊断与体验增强说明.md)
 - [v1.5.5 倒计时实况窗适配说明](docs/notes/WristBridge-v1.5.5-倒计时实况窗适配说明.md)
 - [v1.5.4 实况窗兼容与仿真适配说明](docs/notes/WristBridge-v1.5.4-实况窗兼容与仿真适配说明.md)
 - [v1.5.2 高德打车仿真与三段进度条说明](docs/notes/WristBridge-v1.5.2-高德打车仿真与三段进度条说明.md)
-- 截图：`docs/images/screenshot-home-expanded-v164.png`、`docs/images/screenshot-home-collapsed-v164.png`、`docs/images/screenshot-functions-v164.png`
+- 截图：`docs/images/screenshot-home-v175.png`、`docs/images/screenshot-diag-scroll-v175.png`、`docs/images/screenshot-back-mid-v175.png`
 
 ## 已知限制
 
 - 真实美团 / 淘宝闪购 / 滴滴订单的流体云尚未拿到真实样本；目前验证的是 LiveAlert 仿真链路（若实际走 Seedling 还需样本确认）。
-- 真实高德导航结束后的 3 秒结束延迟体感未复测（按用户要求从 15 秒改为 3 秒）。
+- 真实高德导航结束后的 3 秒结束延迟已按体感确认。
 - 通知范围三档 / 应用选择 / 手机清除→手表跟随尚未实现（需要 hook 华为健康 NotificationPushListener，属于独立工作量）。
 - 未接入 Pantanal 快照（`/data/local/tmp/watchbridge-pantanal.json` 需要 root 脚本生成）。
 
